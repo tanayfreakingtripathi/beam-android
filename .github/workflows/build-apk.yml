@@ -28,7 +28,11 @@ jobs:
           javap -cp classes.jar 'org.webrtc.audio.JavaAudioDeviceModule$Builder' || true
           unzip -l classes.jar | grep -i 'JavaAudioDeviceModule' || true
           javap -cp classes.jar 'org.webrtc.audio.JavaAudioDeviceModule$AudioRecordDataCallback' || true
-          javap -p -cp classes.jar org.webrtc.ScreenCapturerAndroid || true
+          javap -c -p -cp classes.jar org.webrtc.audio.WebRtcAudioRecord | grep -n -i -B3 -A3 'callback\|nativeDataIsRecorded\|Method .*run\|AudioRecordThread' | head -150 || true
+          javap -p -cp classes.jar 'org.webrtc.audio.WebRtcAudioRecord$AudioRecordThread' || true
+          javap -c -p -cp classes.jar 'org.webrtc.audio.WebRtcAudioRecord$AudioRecordThread' | grep -n -i -B2 -A2 'callback\|onAudioDataRecorded\|nativeDataIsRecorded' | head -80 || true
+          javap -c -p -cp classes.jar 'org.webrtc.audio.JavaAudioDeviceModule$Builder' | grep -n -i -A40 'createAudioDeviceModule()' | grep -i 'WebRtcAudioRecord\|invokespecial\|getfield' | head -40 || true
+          javap -cp classes.jar org.webrtc.audio.AudioRecordDataCallback || true
       - run: gradle assembleDebug --stacktrace
       - run: cp app/build/outputs/apk/debug/app-debug.apk Beam.apk
       - uses: softprops/action-gh-release@v2

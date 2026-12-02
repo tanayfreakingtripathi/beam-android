@@ -56,6 +56,8 @@ class BeamService : Service(), MiniServer.Listener {
         const val PORT = 8080
         const val EXTRA_DATA = "projection"
         const val ACTION_STOP = "com.linkjuiced.beam.STOP"
+        // Sound is switched off until phone-audio capture is verified: the microphone must never be sent
+        const val SEND_AUDIO = false
         const val PREFS = "beam"
         const val PREF_MUTE = "mutePhone"
         private const val TAG = "Beam"
@@ -123,7 +125,7 @@ class BeamService : Service(), MiniServer.Listener {
         // real audio (incl. other apps' playback) if its service has the microphone type; otherwise
         // Android feeds it silence as soon as you switch to YouTube etc.
         var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+        if (SEND_AUDIO && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
         startForeground(NOTIF_ID, notification("Starting…"), type)
@@ -165,7 +167,7 @@ class BeamService : Service(), MiniServer.Listener {
         Log.i(TAG, "Encoders: " + enc.supportedCodecs.joinToString { it.name })
         // Sound: only with the microphone permission (Android requires it for capturing other apps' audio)
         val canAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val pa = if (canAudio) PhoneAudio() else null
+        val pa = if (canAudio && SEND_AUDIO) PhoneAudio() else null
         phoneAudio = pa
         val builder = JavaAudioDeviceModule.builder(applicationContext)
             // Plain MIC source: the default VOICE_COMMUNICATION puts the phone in "call" mode,
@@ -360,7 +362,7 @@ class BeamService : Service(), MiniServer.Listener {
         } else ""
         val pa = phoneAudio
         val sound = when {
-            pa == null -> "\n\nSound: off (microphone permission not granted)"
+            pa == null -> if (SEND_AUDIO) "\n\nSound: off (microphone permission not granted)" else "\n\nSound: temporarily off"
             connected == 0 -> ""
             else -> {
                 val proj = if (d != null && System.currentTimeMillis() - lastDiagAt < 6000 && d.has("aKbps")) {
