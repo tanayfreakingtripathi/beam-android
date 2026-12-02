@@ -42,6 +42,8 @@ import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import android.Manifest
+import android.media.AudioManager
+import android.media.MediaRecorder
 import android.content.pm.PackageManager
 import java.net.Inet4Address
 import java.util.concurrent.Executors
@@ -54,6 +56,8 @@ class BeamService : Service(), MiniServer.Listener {
         const val PORT = 8080
         const val EXTRA_DATA = "projection"
         const val ACTION_STOP = "com.linkjuiced.beam.STOP"
+        const val PREFS = "beam"
+        const val PREF_MUTE = "mutePhone"
         private const val TAG = "Beam"
         private const val NOTIF_ID = 1
         @Volatile var running = false
@@ -94,6 +98,7 @@ class BeamService : Service(), MiniServer.Listener {
     private var capH = 0
     private var lastDiag: JSONObject? = null
     private var lastDiagAt = 0L
+    private var savedVolume = -1
 
     private fun post(block: () -> Unit) {
         if (exec.isShutdown) return
@@ -118,6 +123,13 @@ class BeamService : Service(), MiniServer.Listener {
         if (data == null || running) return START_NOT_STICKY
         running = true
         statusText = "Starting…"
+
+        // Optional: silence the phone's own speaker while beaming (restored on stop)
+        if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_MUTE, true)) {
+            val am = getSystemService(AudioManager::class.java)
+            savedVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
+        }
 
         val wm = getSystemService(WifiManager::class.java)
         wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "beam")?.apply { acquire() }
@@ -149,6 +161,9 @@ class BeamService : Service(), MiniServer.Listener {
         val pa = if (canAudio) PhoneAudio() else null
         phoneAudio = pa
         val builder = JavaAudioDeviceModule.builder(applicationContext)
+            // Plain MIC source: the default VOICE_COMMUNICATION puts the phone in "call" mode,
+            // which ducks/cuts other apps' media and applies call processing
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
             .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(false)
             .setUseStereoInput(true)
@@ -372,6 +387,10 @@ class BeamService : Service(), MiniServer.Listener {
 
     override fun onDestroy() {
         running = false
+        if (savedVolume >= 0) {
+            runCatching { getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, savedVolume, 0) }
+            savedVolume = -1
+        }
         statusText = "Not beaming"
         post {
             for (id in peers.keys) signal(id, JSONObject().put("bye", true))

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.widget.Button
+import android.widget.Switch
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -55,6 +56,15 @@ class MainActivity : Activity() {
         })
         status = text(15f, Color.rgb(220, 220, 220))
         root.addView(status)
+        val prefs = getSharedPreferences(BeamService.PREFS, MODE_PRIVATE)
+        root.addView(Switch(this).apply {
+            text = "Mute phone while beaming  "
+            textSize = 15f
+            setTextColor(Color.rgb(220, 220, 220))
+            isChecked = prefs.getBoolean(BeamService.PREF_MUTE, true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(BeamService.PREF_MUTE, on).apply() }
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(text(13f, Color.rgb(141, 141, 147)).apply {
             text = "Tip: turn the phone sideways for full-screen video."
         })
