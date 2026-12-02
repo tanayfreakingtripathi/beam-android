@@ -61,8 +61,10 @@ class BeamService : Service(), MiniServer.Listener {
     }
 
     private class Peer(val pc: PeerConnection) {
-        val pending = ArrayList<IceCandidate>()
+        val pending = ArrayList<IceCandidate>()       // projector's candidates, until its answer is set
+        val outgoing = ArrayList<JSONObject>()        // our candidates, until the offer has been sent
         var remoteSet = false
+        var offerSent = false
     }
 
     private val exec = Executors.newSingleThreadExecutor()
@@ -212,9 +214,12 @@ class BeamService : Service(), MiniServer.Listener {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
         val pc = f.createPeerConnection(cfg, object : PeerConnection.Observer {
-            override fun onIceCandidate(c: IceCandidate) {
-                signal(id, JSONObject().put("candidate", JSONObject()
-                    .put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex)))
+            // The projector page drops candidates that arrive before the offer, so hold them until it's sent
+            override fun onIceCandidate(c: IceCandidate) = post {
+                val p = peers[id] ?: return@post
+                val msg = JSONObject().put("candidate", JSONObject()
+                    .put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex))
+                if (p.offerSent) signal(id, msg) else p.outgoing.add(msg)
             }
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) = post { updateStatus() }
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
@@ -239,6 +244,9 @@ class BeamService : Service(), MiniServer.Listener {
                     override fun onSetSuccess() = post {
                         if (peers[id] !== peer) return@post
                         signal(id, JSONObject().put("sdp", JSONObject().put("type", "offer").put("sdp", offer.description)))
+                        peer.offerSent = true
+                        for (m in peer.outgoing) signal(id, m)
+                        peer.outgoing.clear()
                         tuneSender(pc)
                     }
                 }, offer)
