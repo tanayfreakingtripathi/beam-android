@@ -40,6 +40,24 @@ object Sdp {
         return lines.joinToString("\r\n")
     }
 
+    /** WebRTC audio defaults to voice-call quality (mono, ~32 kbps). Ask for stereo music quality. */
+    fun tuneOpus(sdp: String): String {
+        val m = Regex("a=rtpmap:(\\d+) opus/48000/2", RegexOption.IGNORE_CASE).find(sdp) ?: return sdp
+        val pt = m.groupValues[1]
+        val extra = listOf("stereo=1", "sprop-stereo=1", "maxaveragebitrate=256000", "maxplaybackrate=48000", "useinbandfec=1", "usedtx=0")
+        val keys = extra.map { it.substringBefore('=') }.toSet()
+        val lines = sdp.split("\r\n").toMutableList()
+        val i = lines.indexOfFirst { it.startsWith("a=fmtp:$pt ") }
+        if (i >= 0) {
+            val kept = lines[i].substringAfter(' ').split(";").filter { it.isNotBlank() && it.trim().substringBefore('=') !in keys }
+            lines[i] = "a=fmtp:$pt " + (kept + extra).joinToString(";")
+        } else {
+            val r = lines.indexOfFirst { it.startsWith("a=rtpmap:$pt ") }
+            lines.add(r + 1, "a=fmtp:$pt " + extra.joinToString(";"))
+        }
+        return lines.joinToString("\r\n")
+    }
+
     /** Start (and stay) at a bitrate that looks good on a big screen instead of creeping up. */
     fun boostVideo(sdp: String, startKbps: Int = 8000, minKbps: Int = 3000, maxKbps: Int = 10000): String {
         val hint = "x-google-start-bitrate=$startKbps;x-google-min-bitrate=$minKbps;x-google-max-bitrate=$maxKbps"

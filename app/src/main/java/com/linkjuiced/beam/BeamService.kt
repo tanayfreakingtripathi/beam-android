@@ -35,6 +35,11 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import android.Manifest
+import android.content.pm.PackageManager
 import java.net.Inet4Address
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -75,6 +80,10 @@ class BeamService : Service(), MiniServer.Listener {
     private var helper: SurfaceTextureHelper? = null
     private var source: VideoSource? = null
     private var track: VideoTrack? = null
+    private var adm: JavaAudioDeviceModule? = null
+    private var phoneAudio: PhoneAudio? = null
+    private var audioSource: AudioSource? = null
+    private var audioTrack: AudioTrack? = null
     private val peers = HashMap<String, Peer>()
     private var wifiLock: WifiManager.WifiLock? = null
     private var capW = 0
@@ -128,7 +137,20 @@ class BeamService : Service(), MiniServer.Listener {
         egl = e
         val enc = DefaultVideoEncoderFactory(e.eglBaseContext, true, true)
         Log.i(TAG, "Encoders: " + enc.supportedCodecs.joinToString { it.name })
+        // Sound: only with the microphone permission (Android requires it for capturing other apps' audio)
+        val canAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val pa = if (canAudio) PhoneAudio() else null
+        phoneAudio = pa
+        val builder = JavaAudioDeviceModule.builder(applicationContext)
+            .setUseHardwareAcousticEchoCanceler(false)
+            .setUseHardwareNoiseSuppressor(false)
+            .setUseStereoInput(true)
+            .setSampleRate(48000)
+        if (pa != null) builder.setAudioRecordDataCallback(pa)
+        val module = builder.createAudioDeviceModule()
+        adm = module
         val f = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(module)
             .setVideoEncoderFactory(enc)
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(e.eglBaseContext))
             .createPeerConnectionFactory()
@@ -145,6 +167,18 @@ class BeamService : Service(), MiniServer.Listener {
         cap.startCapture(w, hh, 30)
         capturer = cap; helper = h; source = src
         track = f.createVideoTrack("beam-video", src)
+
+        if (pa != null) {
+            pa.projection = cap.mediaProjection
+            val off = MediaConstraints().apply {
+                for (k in listOf("googEchoCancellation", "googAutoGainControl", "googNoiseSuppression", "googHighpassFilter")) {
+                    mandatory.add(MediaConstraints.KeyValuePair(k, "false"))
+                }
+            }
+            val asrc = f.createAudioSource(off)
+            audioSource = asrc
+            audioTrack = f.createAudioTrack("beam-audio", asrc)
+        }
     }
 
     /** Current screen size in its current orientation, scaled so the long side is at most 1920. */
@@ -186,7 +220,7 @@ class BeamService : Service(), MiniServer.Listener {
         val peer = peers[from] ?: return@post
         if (data.has("sdp")) {
             val o = data.getJSONObject("sdp")
-            val answer = SessionDescription(SessionDescription.Type.ANSWER, Sdp.boostVideo(o.getString("sdp")))
+            val answer = SessionDescription(SessionDescription.Type.ANSWER, Sdp.tuneOpus(Sdp.boostVideo(o.getString("sdp"))))
             peer.pc.setRemoteDescription(object : SdpAdapter() {
                 override fun onSetSuccess() = post {
                     peer.remoteSet = true
@@ -235,11 +269,12 @@ class BeamService : Service(), MiniServer.Listener {
         val peer = Peer(pc)
         peers[id] = peer
         pc.addTrack(t, listOf("beam"))
+        audioTrack?.let { pc.addTrack(it, listOf("beam")) }
 
         pc.createOffer(object : SdpAdapter() {
             override fun onCreateSuccess(desc: SessionDescription?) {
                 desc ?: return
-                val offer = SessionDescription(desc.type, Sdp.preferH264(desc.description))
+                val offer = SessionDescription(desc.type, Sdp.tuneOpus(Sdp.preferH264(desc.description)))
                 pc.setLocalDescription(object : SdpAdapter() {
                     override fun onSetSuccess() = post {
                         if (peers[id] !== peer) return@post
@@ -315,10 +350,14 @@ class BeamService : Service(), MiniServer.Listener {
             peers.clear()
             runCatching { capturer?.stopCapture() }
             runCatching { capturer?.dispose() }
+            runCatching { phoneAudio?.release() }
+            runCatching { audioTrack?.dispose() }
+            runCatching { audioSource?.dispose() }
             runCatching { track?.dispose() }
             runCatching { source?.dispose() }
             runCatching { helper?.dispose() }
             runCatching { factory?.dispose() }
+            runCatching { adm?.release() }
             runCatching { egl?.release() }
             runCatching { wifiLock?.release() }
         }
