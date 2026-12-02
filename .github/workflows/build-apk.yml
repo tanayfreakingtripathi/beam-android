@@ -1,0 +1,30 @@
+# Builds the Beam APK in the cloud on every push and publishes it as the "latest" release,
+# so it can be downloaded and installed straight from the phone.
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug --stacktrace
+      - run: cp app/build/outputs/apk/debug/app-debug.apk Beam.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Beam (latest build)
+          files: Beam.apk
+          make_latest: true

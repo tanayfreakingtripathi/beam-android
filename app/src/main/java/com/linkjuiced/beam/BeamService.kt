@@ -1,0 +1,320 @@
+package com.linkjuiced.beam
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
+import android.hardware.display.DisplayManager
+import android.media.projection.MediaProjection
+import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import android.view.Display
+import android.view.Surface
+import org.json.JSONObject
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
+import org.webrtc.ScreenCapturerAndroid
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import java.net.Inet4Address
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+
+/** Captures the phone screen and streams it to the projector page over WebRTC. */
+class BeamService : Service(), MiniServer.Listener {
+
+    companion object {
+        const val PORT = 8080
+        const val EXTRA_DATA = "projection"
+        const val ACTION_STOP = "com.linkjuiced.beam.STOP"
+        private const val TAG = "Beam"
+        private const val NOTIF_ID = 1
+        @Volatile var running = false
+        @Volatile var statusText = "Not beaming"
+        private var webrtcReady = false
+
+        fun lanIp(ctx: Context): String? {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+            val lp = cm.getLinkProperties(cm.activeNetwork) ?: return null
+            return lp.linkAddresses.map { it.address }
+                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
+        }
+    }
+
+    private class Peer(val pc: PeerConnection) {
+        val pending = ArrayList<IceCandidate>()
+        var remoteSet = false
+    }
+
+    private val exec = Executors.newSingleThreadExecutor()
+    private var server: MiniServer? = null
+    private var egl: EglBase? = null
+    private var factory: PeerConnectionFactory? = null
+    private var capturer: ScreenCapturerAndroid? = null
+    private var helper: SurfaceTextureHelper? = null
+    private var source: VideoSource? = null
+    private var track: VideoTrack? = null
+    private val peers = HashMap<String, Peer>()
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var capW = 0
+    private var capH = 0
+    private var lastDiag: JSONObject? = null
+    private var lastDiagAt = 0L
+
+    private fun post(block: () -> Unit) {
+        if (exec.isShutdown) return
+        try {
+            exec.execute {
+                try { block() } catch (e: Exception) { Log.e(TAG, "error", e) }
+            }
+        } catch (e: RejectedExecutionException) { }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
+        }
+        // Must go foreground (as a screen-capture service) before touching MediaProjection
+        startForeground(NOTIF_ID, notification("Starting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (data == null || running) return START_NOT_STICKY
+        running = true
+        statusText = "Starting…"
+
+        val wm = getSystemService(WifiManager::class.java)
+        wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "beam")?.apply { acquire() }
+
+        post {
+            startCapture(data)
+            server = MiniServer(applicationContext, PORT, this).also { it.start() }
+            updateStatus()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startCapture(data: Intent) {
+        if (!webrtcReady) {
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(applicationContext).createInitializationOptions()
+            )
+            webrtcReady = true
+        }
+        val e = EglBase.create()
+        egl = e
+        val enc = DefaultVideoEncoderFactory(e.eglBaseContext, true, true)
+        Log.i(TAG, "Encoders: " + enc.supportedCodecs.joinToString { it.name })
+        val f = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(enc)
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(e.eglBaseContext))
+            .createPeerConnectionFactory()
+        factory = f
+
+        val cap = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {
+            override fun onStop() { stopSelf() }   // user ended sharing from the system UI
+        })
+        val src = f.createVideoSource(true)
+        val h = SurfaceTextureHelper.create("BeamCapture", e.eglBaseContext)
+        cap.initialize(h, applicationContext, src.capturerObserver)
+        val (w, hh) = captureSize()
+        capW = w; capH = hh
+        cap.startCapture(w, hh, 30)
+        capturer = cap; helper = h; source = src
+        track = f.createVideoTrack("beam-video", src)
+    }
+
+    /** Current screen size in its current orientation, scaled so the long side is at most 1920. */
+    private fun captureSize(): Pair<Int, Int> {
+        val d = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        var w = d.mode.physicalWidth
+        var h = d.mode.physicalHeight
+        val sideways = d.rotation == Surface.ROTATION_90 || d.rotation == Surface.ROTATION_270
+        if (sideways) { val t = w; w = h; h = t }
+        val scale = minOf(1f, 1920f / maxOf(w, h))
+        return ((w * scale).toInt() / 2 * 2) to ((h * scale).toInt() / 2 * 2)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        post {
+            val (w, h) = captureSize()
+            if (w != capW || h != capH) {
+                capW = w; capH = h
+                capturer?.changeCaptureFormat(w, h, 30)
+            }
+        }
+    }
+
+    // ---------- projector connections ----------
+
+    override fun onViewerJoin(id: String) = post { if (track != null) newPeer(id); updateStatus() }
+
+    override fun onViewerLeave(id: String) = post {
+        peers.remove(id)?.let { runCatching { it.pc.dispose() } }
+        updateStatus()
+    }
+
+    override fun onSignal(from: String, data: JSONObject) = post {
+        if (data.has("diag")) {
+            lastDiag = data.getJSONObject("diag"); lastDiagAt = System.currentTimeMillis()
+            updateStatus(); return@post
+        }
+        val peer = peers[from] ?: return@post
+        if (data.has("sdp")) {
+            val o = data.getJSONObject("sdp")
+            val answer = SessionDescription(SessionDescription.Type.ANSWER, Sdp.boostVideo(o.getString("sdp")))
+            peer.pc.setRemoteDescription(object : SdpAdapter() {
+                override fun onSetSuccess() = post {
+                    peer.remoteSet = true
+                    for (c in peer.pending) peer.pc.addIceCandidate(c)
+                    peer.pending.clear()
+                }
+            }, answer)
+        } else if (data.has("candidate")) {
+            val c = data.getJSONObject("candidate")
+            val cand = IceCandidate(c.optString("sdpMid", "0"), c.optInt("sdpMLineIndex", 0), c.getString("candidate"))
+            if (peer.remoteSet) peer.pc.addIceCandidate(cand) else peer.pending.add(cand)
+        }
+    }
+
+    private fun signal(id: String, data: JSONObject) {
+        server?.send(id, JSONObject().put("type", "signal").put("from", "sender").put("data", data))
+    }
+
+    private fun newPeer(id: String) {
+        val f = factory ?: return
+        val t = track ?: return
+        peers.remove(id)?.let { runCatching { it.pc.dispose() } }
+
+        val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
+        val pc = f.createPeerConnection(cfg, object : PeerConnection.Observer {
+            override fun onIceCandidate(c: IceCandidate) {
+                signal(id, JSONObject().put("candidate", JSONObject()
+                    .put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex)))
+            }
+            override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) = post { updateStatus() }
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
+            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+            override fun onAddStream(stream: MediaStream?) {}
+            override fun onRemoveStream(stream: MediaStream?) {}
+            override fun onDataChannel(channel: DataChannel?) {}
+            override fun onRenegotiationNeeded() {}
+        }) ?: return
+        val peer = Peer(pc)
+        peers[id] = peer
+        pc.addTrack(t, listOf("beam"))
+
+        pc.createOffer(object : SdpAdapter() {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                desc ?: return
+                val offer = SessionDescription(desc.type, Sdp.preferH264(desc.description))
+                pc.setLocalDescription(object : SdpAdapter() {
+                    override fun onSetSuccess() = post {
+                        if (peers[id] !== peer) return@post
+                        signal(id, JSONObject().put("sdp", JSONObject().put("type", "offer").put("sdp", offer.description)))
+                        tuneSender(pc)
+                    }
+                }, offer)
+            }
+        }, MediaConstraints())
+    }
+
+    /** High bitrate, and keep the picture sharp (drop frames rather than resolution). */
+    private fun tuneSender(pc: PeerConnection) {
+        for (s in pc.senders) {
+            if (s.track()?.kind() != "video") continue
+            val p = s.parameters
+            p.encodings.firstOrNull()?.let { it.maxBitrateBps = 10_000_000; it.maxFramerate = 30 }
+            p.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            s.setParameters(p)
+        }
+    }
+
+    // ---------- status ----------
+
+    private fun updateStatus() {
+        if (!running) return
+        val connected = peers.values.count {
+            it.pc.connectionState() == PeerConnection.PeerConnectionState.CONNECTED
+        }
+        val head = when {
+            connected > 0 -> "Beaming to projector"
+            (server?.viewerCount() ?: 0) > 0 -> "Projector found, connecting…"
+            else -> "Waiting for projector"
+        }
+        val d = lastDiag
+        val diag = if (d != null && System.currentTimeMillis() - lastDiagAt < 6000) {
+            val dec = when (d.opt("hw")) { true -> "hardware decoder"; false -> "software decoder"; else -> d.optString("impl") }
+            "\n\nProjector: ${d.optString("codec")} · $dec\n${d.optInt("w")}×${d.optInt("h")} · ${d.optInt("fps")} fps · " +
+                String.format("%.1f ms/frame · %.1f%% dropped", d.optDouble("decodeMs", 0.0), d.optDouble("dropPct", 0.0))
+        } else ""
+        statusText = head + diag
+        getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, notification(head))
+    }
+
+    private fun notification(title: String): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel("beam") == null) {
+            nm.createNotificationChannel(NotificationChannel("beam", "Beam", NotificationManager.IMPORTANCE_LOW))
+        }
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, BeamService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, "beam")
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle(title)
+            .setContentText("Projector address: http://${lanIp(this) ?: "?"}:$PORT")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null as Icon?, "Stop", stop).build())
+            .build()
+    }
+
+    override fun onDestroy() {
+        running = false
+        statusText = "Not beaming"
+        post {
+            for (id in peers.keys) signal(id, JSONObject().put("bye", true))
+            server?.stop(); server = null
+            for (p in peers.values) runCatching { p.pc.dispose() }
+            peers.clear()
+            runCatching { capturer?.stopCapture() }
+            runCatching { capturer?.dispose() }
+            runCatching { track?.dispose() }
+            runCatching { source?.dispose() }
+            runCatching { helper?.dispose() }
+            runCatching { factory?.dispose() }
+            runCatching { egl?.release() }
+            runCatching { wifiLock?.release() }
+        }
+        exec.shutdown()
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Beam · Screen</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  video, img { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; display: none; }
+  #msg { position: fixed; top: 50%; left: 0; right: 0; transform: translateY(-50%); text-align: center;
+         font: 32px/1.4 system-ui, sans-serif; color: #eee; padding: 0 40px; }
+  #msg small { display: block; font-size: 20px; color: #888; margin-top: 12px; }
+  .logo { width: 72px; height: 72px; border-radius: 50%; background: #ffd54a; margin: 0 auto 22px; position: relative; }
+  .logo::after { content: ''; position: absolute; left: 28px; top: 20px; border-left: 26px solid #111; border-top: 16px solid transparent; border-bottom: 16px solid transparent; }
+  #osd { position: fixed; top: 28px; right: 32px; display: none; font: 600 22px system-ui, sans-serif;
+         color: #fff; background: rgba(0,0,0,.7); padding: 10px 18px; border-radius: 10px; }
+  #stats { position: fixed; top: 24px; left: 28px; display: none; font: 18px/1.5 ui-monospace, Consolas, monospace;
+           color: #fff; background: rgba(0,0,0,.75); padding: 12px 16px; border-radius: 10px; white-space: pre; }
+  #sound { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); display: none;
+           font: 20px system-ui, sans-serif; color: #111; background: #ffd54a; padding: 10px 20px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<audio id="a" autoplay></audio>
+<img id="m" alt="">
+<div id="msg"><div class="logo"></div>Beam is ready<small>Press Start beaming on your phone or laptop</small></div>
+<div id="osd"></div>
+<div id="stats"></div>
+<div id="sound">Press OK on the remote to turn on sound</div>
+<script>
+(function () {
+  var id = 'v-' + Math.random().toString(36).slice(2);
+  var v = document.getElementById('v'), img = document.getElementById('m');
+  var msg = document.getElementById('msg'), sound = document.getElementById('sound'), osd = document.getElementById('osd');
+  var es = null, pc = null, queue = [], fallbackTimer = null, mode = null;
+
+  function show(html) { msg.innerHTML = html; msg.style.display = 'block'; }
+  function hideMsg() { msg.style.display = 'none'; }
+
+  function post(url, obj) {
+    var x = new XMLHttpRequest();
+    x.open('POST', url, true);
+    x.setRequestHeader('Content-Type', 'application/json');
+    x.send(JSON.stringify(obj));
+  }
+
+  function resetPc() {
+    if (pc) { try { pc.close(); } catch (e) {} }
+    pc = null; queue = []; videoDelaySet = false;
+    if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+  }
+
+  function startMjpeg(reason) {
+    if (mode === 'mjpeg') return;
+    mode = 'mjpeg';
+    resetPc();
+    if (es) { es.close(); es = null; }
+    v.style.display = 'none';
+    show('Compatibility mode<small>Reason: ' + (reason || 'unknown') + '</small>');
+    var shown = false;
+    img.onload = function () {
+      img.style.display = 'block';
+      if (!shown) { shown = true; setTimeout(hideMsg, 4000); }
+    };
+    img.onerror = function () { setTimeout(function () { img.src = '/mjpeg?t=' + Date.now(); }, 2000); };
+    img.src = '/mjpeg?t=' + Date.now();
+  }
+
+  // ---- audio: routed through Web Audio so we can delay it to match the projector's picture ----
+  var audioDelay = 0, actx = null, delayNode = null, srcNode = null, webAudio = false, audioStream = null;
+  var aud = document.getElementById('a');
+  try { audioDelay = +(localStorage.getItem('beamAudioDelay') || 0); } catch (e) {}
+
+  function setupAudio(stream) {
+    webAudio = false;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !stream.getAudioTracks || !stream.getAudioTracks().length) return;
+    try {
+      if (!actx) {
+        actx = new AC();
+        delayNode = actx.createDelay(2.0);
+        delayNode.connect(actx.destination);
+      }
+      if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
+      srcNode = actx.createMediaStreamSource(stream);
+      srcNode.connect(delayNode);
+      delayNode.delayTime.value = Math.max(0, audioDelay) / 1000;
+      webAudio = true;
+    } catch (e) { webAudio = false; }
+  }
+
+  function needSoundPrompt() {
+    if (webAudio) return actx.state !== 'running';
+    return !!aud.srcObject && aud.paused;
+  }
+
+  // offset > 0: hold sound back (Web Audio delay). offset < 0: hold picture back (video jitter buffer).
+  var videoDelaySet = false, videoDelayBroken = false;
+  function applyOffset() {
+    var aMs = Math.max(0, audioDelay), vMs = Math.max(0, -audioDelay), videoOk = false;
+    if (delayNode) delayNode.delayTime.value = aMs / 1000;
+    if (videoDelayBroken) vMs = 0;
+    if ((vMs > 0 || videoDelaySet) && pc && pc.getReceivers) {
+      var rs = pc.getReceivers();
+      for (var i = 0; i < rs.length; i++) {
+        var r = rs[i];
+        if (!r.track || r.track.kind !== 'video') continue;
+        try {
+          if ('jitterBufferTarget' in r) { r.jitterBufferTarget = vMs; videoOk = true; }
+          else if ('playoutDelayHint' in r) { r.playoutDelayHint = vMs / 1000; videoOk = true; }
+        } catch (e) {}
+      }
+      videoDelaySet = vMs > 0;
+      if (vMs > 0 && videoOk) watchVideo();
+    }
+    return { audio: webAudio, video: videoOk && !videoDelayBroken };
+  }
+
+  // If delaying the picture freezes it on this browser, undo it and remember that it's unsupported
+  function watchVideo() {
+    var t0 = v.currentTime;
+    setTimeout(function () {
+      if (!videoDelaySet || !pc) return;
+      if (v.currentTime === t0 || v.paused) {
+        videoDelayBroken = true;
+        applyOffsetReset();
+        osd.textContent = 'Picture delay not supported on this browser \u2014 using 0';
+        osd.style.display = 'block';
+        clearTimeout(osdTimer); osdTimer = setTimeout(function () { osd.style.display = 'none'; }, 3500);
+      }
+    }, 2500);
+  }
+  function applyOffsetReset() {
+    var rs = pc ? pc.getReceivers() : [];
+    for (var i = 0; i < rs.length; i++) {
+      var r = rs[i];
+      if (!r.track || r.track.kind !== 'video') continue;
+      try {
+        if ('jitterBufferTarget' in r) r.jitterBufferTarget = null;
+        else if ('playoutDelayHint' in r) r.playoutDelayHint = null;
+      } catch (e) {}
+    }
+    videoDelaySet = false;
+    var pv = v.play(); if (pv && pv.catch) pv.catch(function () {});
+  }
+
+  function playVideo() {
+    v.muted = true;              // the video element is picture only
+    var pv = v.play(); if (pv && pv.catch) pv.catch(function () {});
+    if (webAudio) {
+      if (actx.state !== 'running' && actx.resume) actx.resume().then(updateSoundPrompt, updateSoundPrompt);
+    } else if (aud.srcObject) {
+      var pa = aud.play(); if (pa && pa.catch) pa.catch(updateSoundPrompt);
+    }
+    setTimeout(updateSoundPrompt, 500);
+  }
+
+  function updateSoundPrompt() { sound.style.display = (mode === 'webrtc' && v.srcObject && needSoundPrompt()) ? 'block' : 'none'; }
+
+  var osdTimer = null;
+  function setAudioDelay(ms) {
+    audioDelay = Math.max(-1000, Math.min(1000, Math.round(ms)));
+    try { localStorage.setItem('beamAudioDelay', String(audioDelay)); } catch (e) {}
+    var ok = applyOffset();
+    var supported = audioDelay > 0 ? ok.audio : audioDelay < 0 ? ok.video : true;
+    osd.textContent = 'Lip sync: ' + (audioDelay > 0 ? '+' : audioDelay < 0 ? '\u2212' : '') + Math.abs(audioDelay) + ' ms' +
+      (audioDelay > 0 ? ' (sound later)' : audioDelay < 0 ? ' (picture later)' : '') + (supported ? '' : ' \u2014 not supported here');
+    osd.style.display = 'block';
+    clearTimeout(osdTimer); osdTimer = setTimeout(function () { osd.style.display = 'none'; }, 1800);
+  }
+
+  function idle(title) {
+    resetPc(); v.style.display = 'none'; sound.style.display = 'none';
+    if (srcNode) { try { srcNode.disconnect(); } catch (e) {} srcNode = null; }
+    aud.srcObject = null; audioStream = null;
+    show('<div class="logo"></div>' + title + '<small>Press Start beaming on your phone or laptop</small>');
+  }
+
+  function onSignal(d) {
+    if (d.bye) { idle('Paused'); return; }
+    if (typeof d.audioDelay === 'number') { setAudioDelay(d.audioDelay); return; }
+    if (d.sdp) {
+      resetPc();
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.ontrack = function (e) {
+        var st = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
+        if (e.track.kind === 'video') {
+          v.srcObject = st;
+          if (audioDelay < 0) setTimeout(applyOffset, 1500);  // only touch the video pipeline once it is running
+        } else {
+          audioStream = st;
+          setupAudio(audioStream);
+          if (!webAudio) { aud.srcObject = audioStream; }
+        }
+        playVideo();
+      };
+      pc.onicecandidate = function (e) {
+        if (e.candidate) post('/signal', { to: 'sender', from: id, data: { candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate } });
+      };
+      pc.oniceconnectionstatechange = function () {
+        var s = pc && pc.iceConnectionState;
+        if (s === 'connected' || s === 'completed') {
+          if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+          v.style.display = 'block'; hideMsg();
+        } else if (s === 'failed') {
+          startMjpeg('connection failed (' + s + ')');
+        }
+      };
+      // If WebRTC can't connect within 10s, switch to compatibility mode
+      fallbackTimer = setTimeout(function () { startMjpeg('timed out, state: ' + (pc ? pc.iceConnectionState : 'none')); }, 10000);
+      var cur = pc;
+      cur.setRemoteDescription(d.sdp)
+        .then(function () { return cur.createAnswer(); })
+        .then(function (a) { return cur.setLocalDescription(a); })
+        .then(function () {
+          post('/signal', { to: 'sender', from: id, data: { sdp: cur.localDescription.toJSON ? cur.localDescription.toJSON() : cur.localDescription } });
+          for (var i = 0; i < queue.length; i++) cur.addIceCandidate(queue[i]).catch(function () {});
+          queue = [];
+        })
+        .catch(function (err) { startMjpeg('setup error: ' + (err && err.name)); });
+    } else if (d.candidate) {
+      if (pc && pc.remoteDescription) pc.addIceCandidate(d.candidate).catch(function () {});
+      else queue.push(d.candidate);
+    }
+  }
+
+  function startWebrtc() {
+    mode = 'webrtc';
+    es = new EventSource('/events?role=viewer&mode=webrtc&id=' + id);
+    es.onmessage = function (e) {
+      var m = JSON.parse(e.data);
+      if (m.type === 'signal') onSignal(m.data);
+      else if (m.type === 'sender-left') {
+        idle('Beam stopped');
+      }
+    };
+  }
+
+  function userGesture() {
+    if (mode === 'webrtc') {
+      if (webAudio && actx.state !== 'running') actx.resume().then(updateSoundPrompt, updateSoundPrompt);
+      else if (!webAudio && aud.srcObject && aud.paused) { aud.play(); }
+      updateSoundPrompt();
+    }
+    var el = document.documentElement;
+    var fs = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (fs && !document.fullscreenElement && !document.webkitFullscreenElement) { try { fs.call(el); } catch (e) {} }
+  }
+  document.addEventListener('keydown', userGesture);
+  document.addEventListener('click', userGesture);
+
+  // ---- quality diagnostics: measured here, shown on the laptop, and on screen with the Up key ----
+  var statsEl = document.getElementById('stats'), statsOn = location.search.indexOf('stats') >= 0, prevIn = null;
+  setInterval(function () {
+    if (mode !== 'webrtc' || !pc || !pc.getStats) { prevIn = null; return; }
+    var cur = pc;
+    cur.getStats().then(function (rep) {
+      var inb = null, codecs = {};
+      rep.forEach(function (r) {
+        if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inb = r;
+        else if (r.type === 'codec') codecs[r.id] = r;
+      });
+      if (!inb) return;
+      var d = { at: Date.now(), w: inb.frameWidth || 0, h: inb.frameHeight || 0, fps: Math.round(inb.framesPerSecond || 0),
+                codec: inb.codecId && codecs[inb.codecId] ? codecs[inb.codecId].mimeType.replace('video/', '') : '',
+                impl: inb.decoderImplementation || '',
+                hw: typeof inb.powerEfficientDecoder === 'boolean' ? inb.powerEfficientDecoder : null,
+                decodeMs: 0, dropPct: 0 };
+      if (prevIn) {
+        var fd = (inb.framesDecoded || 0) - prevIn.framesDecoded;
+        var td = (inb.totalDecodeTime || 0) - prevIn.totalDecodeTime;
+        var dr = (inb.framesDropped || 0) - prevIn.framesDropped;
+        if (fd > 0) d.decodeMs = td * 1000 / fd;
+        if (fd + dr > 0) d.dropPct = dr * 100 / (fd + dr);
+      }
+      prevIn = { framesDecoded: inb.framesDecoded || 0, totalDecodeTime: inb.totalDecodeTime || 0, framesDropped: inb.framesDropped || 0 };
+      post('/signal', { to: 'sender', from: id, data: { diag: d } });
+      if (statsOn) {
+        statsEl.textContent = d.codec + '  ' + d.w + '\u00d7' + d.h + '  ' + d.fps + ' fps\n' +
+          'decode ' + d.decodeMs.toFixed(1) + ' ms/frame  dropped ' + d.dropPct.toFixed(1) + '%\n' +
+          (d.hw === true ? 'hardware decoder' : d.hw === false ? 'software decoder' : (d.impl || 'decoder: unknown'));
+        statsEl.style.display = 'block';
+      }
+    }).catch(function () {});
+  }, 2000);
+  document.addEventListener('keydown', function (e) {
+    if (e.keyCode === 38) { statsOn = !statsOn; if (!statsOn) statsEl.style.display = 'none'; }  // Up arrow toggles stats
+  });
+
+  var forceFallback = location.search.indexOf('mjpeg') >= 0;
+  if (forceFallback) startMjpeg('forced with ?mjpeg');
+  else if (!window.RTCPeerConnection) startMjpeg('browser has no WebRTC');
+  else if (!window.EventSource) startMjpeg('browser has no EventSource');
+  else startWebrtc();
+})();
+</script>
+</body>
+</html>
