@@ -63,6 +63,8 @@ class BeamService : Service(), MiniServer.Listener {
         private const val TAG = "Beam"
         private const val NOTIF_ID = 1
         @Volatile var running = false
+        /** The running service, for "Send to projector" while beaming. */
+        @Volatile var current: BeamService? = null
         @Volatile var statusText = "Not beaming"
         private var webrtcReady = false
 
@@ -112,6 +114,18 @@ class BeamService : Service(), MiniServer.Listener {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+    }
+
+    /** Tell the projector page to open a link, then stop beaming (the projector takes over). */
+    fun openOnProjector(msg: JSONObject): Int {
+        val n = server?.broadcast(msg) ?: 0
+        if (n > 0) Handler(Looper.getMainLooper()).postDelayed({ stopSelf() }, 1500)
+        return n
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
@@ -399,6 +413,7 @@ class BeamService : Service(), MiniServer.Listener {
 
     override fun onDestroy() {
         running = false
+        if (current === this) current = null
         if (savedVolume >= 0) {
             runCatching { getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, savedVolume, 0) }
             savedVolume = -1

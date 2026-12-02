@@ -65,6 +65,13 @@ class MiniServer(private val ctx: Context, private val port: Int, private val li
 
     fun viewerCount(): Int = viewers.size
 
+    /** Send a message to every connected projector page; returns how many got it. */
+    fun broadcast(msg: JSONObject): Int {
+        val all = viewers.values.toList()
+        for (v in all) write(v, "data: $msg\n\n")
+        return all.size
+    }
+
     fun send(id: String, msg: JSONObject) {
         viewers[id]?.let { write(it, "data: $msg\n\n") }
     }
