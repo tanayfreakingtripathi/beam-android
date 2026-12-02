@@ -19,6 +19,10 @@ import java.nio.ByteBuffer
 class PhoneAudio : AudioRecordDataCallback {
 
     @Volatile var projection: MediaProjection? = null
+    /** Human-readable state for the app screen. */
+    @Volatile var status = "Sound: waiting for the projector"
+    @Volatile private var peak = 0
+    @Volatile private var callbacks = 0L
     private var record: AudioRecord? = null
     private var thread: Thread? = null
     @Volatile private var running = false
@@ -34,6 +38,7 @@ class PhoneAudio : AudioRecordDataCallback {
     private var scratch = ByteArray(0)
 
     override fun onAudioDataRecorded(audioFormat: Int, channelCount: Int, sampleRate: Int, audioBuffer: ByteBuffer) {
+        callbacks++
         if (record == null || channelCount != channels || sampleRate != rate) start(channelCount, sampleRate)
         val n = audioBuffer.capacity()
         if (scratch.size < n) scratch = ByteArray(n)
@@ -79,7 +84,18 @@ class PhoneAudio : AudioRecordDataCallback {
                 val buf = ByteArray(sampleRate * channelCount * 2 / 100)   // 10 ms
                 while (running) {
                     val got = r.read(buf, 0, buf.size)
-                    if (got <= 0) continue
+                    if (got <= 0) { status = "Sound: capture read error ($got)"; Thread.sleep(10); continue }
+                    var p = 0
+                    var i = 0
+                    while (i + 1 < got) {
+                        val v = (buf[i].toInt() and 0xff) or (buf[i + 1].toInt() shl 8)
+                        val a = if (v < 0) -v else v
+                        if (a > p) p = a
+                        i += 2
+                    }
+                    peak = maxOf(p, peak * 9 / 10)
+                    val pct = peak * 100 / 32768
+                    status = if (pct > 0) "Sound: capturing phone audio · level $pct%" else "Sound: capturing, but the phone is silent (is something playing?)" 
                     synchronized(lock) {
                         for (i in 0 until got) {
                             ring[writePos] = buf[i]
@@ -89,8 +105,10 @@ class PhoneAudio : AudioRecordDataCallback {
                     }
                 }
             }, "BeamAudio").apply { priority = Thread.MAX_PRIORITY; start() }
+            status = "Sound: capture started"
             Log.i("Beam", "Phone audio capture started: $sampleRate Hz, $channelCount ch")
         } catch (e: Exception) {
+            status = "Sound: capture failed: ${e.javaClass.simpleName} ${e.message ?: ""}"
             Log.e("Beam", "Phone audio capture failed", e)
         }
     }

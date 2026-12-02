@@ -251,13 +251,14 @@
   document.addEventListener('click', userGesture);
 
   // ---- quality diagnostics: measured here, shown on the laptop, and on screen with the Up key ----
-  var statsEl = document.getElementById('stats'), statsOn = location.search.indexOf('stats') >= 0, prevIn = null;
+  var statsEl = document.getElementById('stats'), statsOn = location.search.indexOf('stats') >= 0, prevIn = null, prevA = null;
   setInterval(function () {
     if (mode !== 'webrtc' || !pc || !pc.getStats) { prevIn = null; return; }
     var cur = pc;
     cur.getStats().then(function (rep) {
-      var inb = null, codecs = {};
+      var inb = null, ain = null, codecs = {};
       rep.forEach(function (r) {
+        if (r.type === 'inbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio')) ain = r;
         if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inb = r;
         else if (r.type === 'codec') codecs[r.id] = r;
       });
@@ -273,6 +274,13 @@
         var dr = (inb.framesDropped || 0) - prevIn.framesDropped;
         if (fd > 0) d.decodeMs = td * 1000 / fd;
         if (fd + dr > 0) d.dropPct = dr * 100 / (fd + dr);
+      }
+      if (ain) {
+        var now = Date.now();
+        if (prevA) d.aKbps = Math.round(((ain.bytesReceived || 0) - prevA.b) * 8 / Math.max(1, now - prevA.t));
+        prevA = { b: ain.bytesReceived || 0, t: now };
+        d.aLevel = Math.round((ain.audioLevel || 0) * 100);
+        d.aState = webAudio && actx ? actx.state : (aud.srcObject ? (aud.paused ? 'suspended' : 'running') : 'none');
       }
       prevIn = { framesDecoded: inb.framesDecoded || 0, totalDecodeTime: inb.totalDecodeTime || 0, framesDropped: inb.framesDropped || 0 };
       post('/signal', { to: 'sender', from: id, data: { diag: d } });

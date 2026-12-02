@@ -126,6 +126,9 @@ class BeamService : Service(), MiniServer.Listener {
             startCapture(data)
             server = MiniServer(applicationContext, PORT, this).also { it.start() }
             updateStatus()
+            Thread {
+                while (running) { try { Thread.sleep(2000) } catch (e: InterruptedException) { break }; post { updateStatus() } }
+            }.start()
         }
         return START_NOT_STICKY
     }
@@ -333,7 +336,19 @@ class BeamService : Service(), MiniServer.Listener {
             "\n\nProjector: ${d.optString("codec")} · $dec\n${d.optInt("w")}×${d.optInt("h")} · ${d.optInt("fps")} fps · " +
                 String.format("%.1f ms/frame · %.1f%% dropped", d.optDouble("decodeMs", 0.0), d.optDouble("dropPct", 0.0))
         } else ""
-        statusText = head + diag
+        val pa = phoneAudio
+        val sound = when {
+            pa == null -> "\n\nSound: off (microphone permission not granted)"
+            connected == 0 -> ""
+            else -> {
+                val proj = if (d != null && System.currentTimeMillis() - lastDiagAt < 6000 && d.has("aKbps")) {
+                    val on = when (d.optString("aState")) { "running" -> "playing"; "" -> "?"; else -> "blocked, press OK on the remote" }
+                    "\nProjector sound: ${d.optInt("aKbps")} kbps received · level ${d.optInt("aLevel")}% · $on"
+                } else ""
+                "\n\n" + pa.status + proj
+            }
+        }
+        statusText = head + diag + sound
         getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, notification(head))
     }
 
