@@ -12,6 +12,10 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -30,7 +34,6 @@ import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpParameters
-import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
@@ -76,7 +79,8 @@ class BeamService : Service(), MiniServer.Listener {
     private var server: MiniServer? = null
     private var egl: EglBase? = null
     private var factory: PeerConnectionFactory? = null
-    private var capturer: ScreenCapturerAndroid? = null
+    private var capturer: ProjectionCapturer? = null
+    private var projection: MediaProjection? = null
     private var helper: SurfaceTextureHelper? = null
     private var source: VideoSource? = null
     private var track: VideoTrack? = null
@@ -156,9 +160,15 @@ class BeamService : Service(), MiniServer.Listener {
             .createPeerConnectionFactory()
         factory = f
 
-        val cap = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val proj = mpm.getMediaProjection(Activity.RESULT_OK, data)
+        proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }   // user ended sharing from the system UI
-        })
+            // Android 14+: the shared screen/app changed size (rotation, switching apps)
+            override fun onCapturedContentResize(width: Int, height: Int) = post { resizeTo(width, height) }
+        }, Handler(Looper.getMainLooper()))
+        projection = proj
+        val cap = ProjectionCapturer(proj)
         val src = f.createVideoSource(true)
         val h = SurfaceTextureHelper.create("BeamCapture", e.eglBaseContext)
         cap.initialize(h, applicationContext, src.capturerObserver)
@@ -169,7 +179,7 @@ class BeamService : Service(), MiniServer.Listener {
         track = f.createVideoTrack("beam-video", src)
 
         if (pa != null) {
-            pa.projection = cap.mediaProjection
+            pa.projection = proj
             val off = MediaConstraints().apply {
                 for (k in listOf("googEchoCancellation", "googAutoGainControl", "googNoiseSuppression", "googHighpassFilter")) {
                     mandatory.add(MediaConstraints.KeyValuePair(k, "false"))
@@ -194,13 +204,18 @@ class BeamService : Service(), MiniServer.Listener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        post {
-            val (w, h) = captureSize()
-            if (w != capW || h != capH) {
-                capW = w; capH = h
-                capturer?.changeCaptureFormat(w, h, 30)
-            }
-        }
+        post { val (w, h) = captureSize(); resizeTo(w, h) }
+    }
+
+    /** Resize the capture (keeping the long side at most 1920) without restarting the share. */
+    private fun resizeTo(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val scale = minOf(1f, 1920f / maxOf(width, height))
+        val w = (width * scale).toInt() / 2 * 2
+        val h = (height * scale).toInt() / 2 * 2
+        if (w == capW && h == capH) return
+        capW = w; capH = h
+        capturer?.changeCaptureFormat(w, h, 30)
     }
 
     // ---------- projector connections ----------
@@ -350,6 +365,7 @@ class BeamService : Service(), MiniServer.Listener {
             peers.clear()
             runCatching { capturer?.stopCapture() }
             runCatching { capturer?.dispose() }
+            runCatching { projection?.stop() }
             runCatching { phoneAudio?.release() }
             runCatching { audioTrack?.dispose() }
             runCatching { audioSource?.dispose() }
