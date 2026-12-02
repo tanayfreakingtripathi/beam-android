@@ -119,7 +119,14 @@ class BeamService : Service(), MiniServer.Listener {
             @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
         }
         // Must go foreground (as a screen-capture service) before touching MediaProjection
-        startForeground(NOTIF_ID, notification("Starting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        // Also declare "microphone": since Android 14 an app in the background only keeps receiving
+        // real audio (incl. other apps' playback) if its service has the microphone type; otherwise
+        // Android feeds it silence as soon as you switch to YouTube etc.
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        startForeground(NOTIF_ID, notification("Starting…"), type)
         if (data == null || running) return START_NOT_STICKY
         running = true
         statusText = "Starting…"
