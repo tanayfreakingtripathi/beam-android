@@ -57,7 +57,7 @@ class BeamService : Service(), MiniServer.Listener {
         const val EXTRA_DATA = "projection"
         const val ACTION_STOP = "com.linkjuiced.beam.STOP"
         // Sound is switched off until phone-audio capture is verified: the microphone must never be sent
-        const val SEND_AUDIO = false
+        const val SEND_AUDIO = true
         const val PREFS = "beam"
         const val PREF_MUTE = "mutePhone"
         private const val TAG = "Beam"
@@ -177,8 +177,11 @@ class BeamService : Service(), MiniServer.Listener {
             .setUseHardwareNoiseSuppressor(false)
             .setUseStereoInput(true)
             .setSampleRate(48000)
-        if (pa != null) builder.setAudioRecordDataCallback(pa)
+        if (pa != null) builder.setAudioRecordStateCallback(pa).setSamplesReadyCallback(pa)
         val module = builder.createAudioDeviceModule()
+        // Silent until PhoneAudio has swapped the microphone for phone playback
+        module.setMicrophoneMute(true)
+        pa?.module = module
         adm = module
         val f = PeerConnectionFactory.builder()
             .setAudioDeviceModule(module)
