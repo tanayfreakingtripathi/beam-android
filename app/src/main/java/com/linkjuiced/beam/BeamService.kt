@@ -60,6 +60,7 @@ class BeamService : Service(), MiniServer.Listener {
         const val SEND_AUDIO = true
         const val PREFS = "beam"
         const val PREF_MUTE = "mutePhone"
+        const val PREF_FILL = "fillScreen"
         private const val TAG = "Beam"
         private const val NOTIF_ID = 1
         @Volatile var running = false
@@ -125,6 +126,11 @@ class BeamService : Service(), MiniServer.Listener {
         val n = server?.broadcast(msg) ?: 0
         if (n > 0) Handler(Looper.getMainLooper()).postDelayed({ stopSelf() }, 1500)
         return n
+    }
+
+    /** Switch the projector page between filling the screen and showing the whole phone screen. */
+    fun setFill(on: Boolean) = post {
+        for (id in peers.keys) signal(id, JSONObject().put("fill", on))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -327,6 +333,8 @@ class BeamService : Service(), MiniServer.Listener {
         }) ?: return
         val peer = Peer(pc)
         peers[id] = peer
+        signal(id, JSONObject().put("initial", true)
+            .put("fill", getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_FILL, true)))
         pc.addTrack(t, listOf("beam"))
         audioTrack?.let { pc.addTrack(it, listOf("beam")) }
 

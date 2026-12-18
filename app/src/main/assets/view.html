@@ -45,6 +45,33 @@
     x.send(JSON.stringify(obj));
   }
 
+  // ---- Fill screen: a sideways phone is longer than the projector's 16:9, so zoom until the height fits.
+  // For normal video this only cuts off the black bars the phone itself adds left and right.
+  // An upright phone always stays whole. Sized by hand because TV browsers can ignore object-fit: cover.
+  var fill = true;
+  function layout() {
+    var W = window.innerWidth, H = window.innerHeight;
+    place(v, v.videoWidth, v.videoHeight, W, H);
+    place(img, img.naturalWidth, img.naturalHeight, W, H);
+  }
+  function place(el, w, h, W, H) {
+    var s = el.style;
+    if (fill && w && h && H && w / h > W / H) {
+      var fw = Math.ceil(H * w / h);
+      s.width = fw + 'px'; s.height = H + 'px'; s.left = Math.round((W - fw) / 2) + 'px';
+    } else { s.width = s.height = s.left = ''; }
+  }
+  function setFill(on, quiet) {
+    fill = !!on; layout();
+    if (quiet) return;
+    osd.textContent = fill ? 'Fill screen' : 'Show whole phone screen';
+    osd.style.display = 'block';
+    clearTimeout(osdTimer); osdTimer = setTimeout(function () { osd.style.display = 'none'; }, 1800);
+  }
+  v.addEventListener('loadedmetadata', layout);
+  v.addEventListener('resize', layout);       // phone was turned
+  window.addEventListener('resize', layout);  // browser went fullscreen
+
   function resetPc() {
     if (pc) { try { pc.close(); } catch (e) {} }
     pc = null; queue = []; videoDelaySet = false;
@@ -60,7 +87,7 @@
     show('Compatibility mode<small>Reason: ' + (reason || 'unknown') + '</small>');
     var shown = false;
     img.onload = function () {
-      img.style.display = 'block';
+      img.style.display = 'block'; layout();
       if (!shown) { shown = true; setTimeout(hideMsg, 4000); }
     };
     img.onerror = function () { setTimeout(function () { img.src = '/mjpeg?t=' + Date.now(); }, 2000); };
@@ -178,6 +205,7 @@
   }
 
   function onSignal(d) {
+    if (typeof d.fill === 'boolean') { setFill(d.fill, d.initial); return; }
     if (d.bye) { idle('Paused'); return; }
     if (typeof d.audioDelay === 'number') { setAudioDelay(d.audioDelay); return; }
     if (d.sdp) {
@@ -299,6 +327,7 @@
   }, 2000);
   document.addEventListener('keydown', function (e) {
     if (e.keyCode === 38) { statsOn = !statsOn; if (!statsOn) statsEl.style.display = 'none'; }  // Up arrow toggles stats
+    if (e.keyCode === 40) setFill(!fill);  // Down arrow toggles Fill screen
   });
 
   var forceFallback = location.search.indexOf('mjpeg') >= 0;

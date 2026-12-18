@@ -65,6 +65,17 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(BeamService.PREF_MUTE, on).apply() }
             setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(Switch(this).apply {
+            text = "Fill projector screen  "
+            textSize = 15f
+            setTextColor(Color.rgb(220, 220, 220))
+            isChecked = prefs.getBoolean(BeamService.PREF_FILL, true)
+            setOnCheckedChangeListener { _, on ->
+                prefs.edit().putBoolean(BeamService.PREF_FILL, on).apply()
+                BeamService.current?.setFill(on)
+            }
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(text(13f, Color.rgb(141, 141, 147)).apply {
             text = "Tip: turn the phone sideways for full-screen video."
         })
